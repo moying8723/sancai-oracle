@@ -258,6 +258,16 @@ const pageStats = {
   ssq: parseLatestPageStats("ssq", pageSsq),
   kl8: parseLatestPageStats("kl8", pageKl8),
 };
+for (const stats of Object.values(pageStats)) {
+  // 开奖详情页尚未更新时，销/奖池/头奖可能同时为 0；统一转成 null，
+  // 前端会显示“—”，避免把“尚未更新”误读成“0 注头奖”。
+  if (!stats.pool && !stats.sales && !stats.firstPrizeCount) {
+    stats.pool = null;
+    stats.sales = null;
+    stats.firstPrizeCount = null;
+    stats.firstPrize = null;
+  }
+}
 for (const [key, draws] of Object.entries({ dlt, ssq, kl8 })) {
   const latest = draws[draws.length - 1];
   Object.assign(latest, pageStats[key]);
