@@ -20,7 +20,7 @@ const headTags = `
   <meta name="application-name" content="天机三彩" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="天机三彩" />
 `;
 
@@ -38,8 +38,8 @@ const swRegister = `
 `;
 
 let html = app;
-const themeTag = '<meta name="theme-color" content="#06080d" />';
-if (!html.includes(themeTag)) throw new Error("未找到 theme-color 注入点");
+const themeTag = html.match(/<meta name="theme-color"[^>]*>/)?.[0];
+if (!themeTag) throw new Error("未找到 theme-color 注入点");
 html = html.replace(themeTag, themeTag + headTags);
 if (!html.includes("</body>")) throw new Error("未找到 </body> 注入点");
 html = html.replace("</body>", swRegister + "\n</body>");
