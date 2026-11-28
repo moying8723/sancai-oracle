@@ -19,7 +19,9 @@
   const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
   const CN_DIGITS = ["", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖", "拾"];
   const KL8_CN = { 10: "选十", 9: "选九", 8: "选八", 7: "选七", 6: "选六", 5: "选五", 4: "选四", 3: "选三", 2: "选二", 1: "选一" };
-  const STRATEGY_GLYPHS = { balanced: "衡", hot: "热", cold: "冷", golden: "黄", markov: "联", random: "随" };
+  const STRATEGY_GLYPHS = { adaptive: "衍", hot: "热", cold: "冷", golden: "黄", markov: "联", random: "随" };
+  const THEME_LABELS = { light: "明亮", dark: "暗色" };
+  const THEME_COLORS = { light: "#f5f1e8", dark: "#070b11" };
   const ORACLE_LINES = [
     "冷热相生，奇偶相济",
     "数有起伏，心贵从容",
@@ -43,7 +45,8 @@
 
   const state = {
     game: "dlt",
-    strategy: "balanced",
+    theme: "light",
+    strategy: "adaptive",
     count: 1,
     pick: 10,
     windowSize: 100,
@@ -62,6 +65,7 @@
     busy: false,
     pendingGenerate: false,
     lastLabKey: "",
+    lastAnalysis: null,
   };
 
   let statsCache = { key: "", stats: null };
@@ -92,7 +96,9 @@
     const saved = readStorage(STORAGE_SETTINGS);
     if (!saved || typeof saved !== "object") return;
     if (E.GAMES[saved.game]) state.game = saved.game;
+    if (THEME_LABELS[saved.theme]) state.theme = saved.theme;
     if (E.STRATEGIES[saved.strategy]) state.strategy = saved.strategy;
+    else if (saved.strategy === "balanced") state.strategy = "adaptive";
     if (Number.isInteger(saved.count)) state.count = clamp(saved.count, 1, 10);
     if (Number.isInteger(saved.pick)) state.pick = clamp(saved.pick, 1, 10);
     if (Number.isFinite(Number(saved.windowSize))) state.windowSize = Number(saved.windowSize);
@@ -105,6 +111,7 @@
   function persistSettings() {
     writeStorage(STORAGE_SETTINGS, {
       game: state.game,
+      theme: state.theme,
       strategy: state.strategy,
       count: state.count,
       pick: state.pick,
@@ -187,6 +194,46 @@
       };
     }
     return statsCache.stats;
+  }
+
+  function isLightTheme() {
+    return document.documentElement.dataset.theme !== "dark";
+  }
+
+  function updateThemeChrome() {
+    const light = isLightTheme();
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", light ? THEME_COLORS.light : THEME_COLORS.dark);
+    const label = $("#theme-label");
+    if (label) label.textContent = THEME_LABELS[state.theme] || "明亮";
+    const button = $("#btn-theme");
+    if (button) {
+      button.setAttribute("aria-label", light ? "切换到暗色主题" : "切换到明亮主题");
+      button.setAttribute("title", light ? "切换到暗色主题" : "切换到明亮主题");
+    }
+    if (typeof window.__syncSkyTheme === "function") window.__syncSkyTheme();
+  }
+
+  function refreshThemeDependentViews() {
+    try {
+      renderHeatmap();
+      renderReport();
+      renderTrend();
+    } catch (error) {
+      console.warn("主题刷新失败", error);
+    }
+  }
+
+  function applyTheme(theme, options = {}) {
+    state.theme = THEME_LABELS[theme] ? theme : "light";
+    document.documentElement.dataset.theme = state.theme;
+    updateThemeChrome();
+    if (options.refresh !== false) refreshThemeDependentViews();
+    if (options.persist) persistSettings();
+  }
+
+  function toggleTheme() {
+    applyTheme(state.theme === "light" ? "dark" : "light", { persist: true, refresh: true });
   }
   function mainTone() {
     return state.game === "kl8" ? "gold" : "red";
@@ -387,6 +434,7 @@
       button.setAttribute("aria-checked", String(active));
     });
     updateLabLabel();
+    updateFoot();
   }
   function renderFilters() {
     $$("#filter-toggles input[data-filter]").forEach((input) => {
@@ -420,6 +468,8 @@
     if (!foot) return;
     if (state.game === "kl8" && state.pick < 4) {
       foot.innerHTML = `当前为「${KL8_CN[state.pick]}」玩法 · 结构过滤不生效 · 仅供娱乐`;
+    } else if (state.strategy === "adaptive") {
+      foot.innerHTML = `基于 <b id="foot-window">${windowSize}</b> 期 · 动态重号/和值目标 · 每注独立剧本`;
     } else {
       foot.innerHTML = `基于 <b id="foot-window">${windowSize}</b> 期统计 · 只生成结构均衡的号码`;
     }
@@ -492,9 +542,10 @@
   /* ------------------------------- Heat / rank ----------------------------- */
   function heatColor(heat) {
     const h = clamp(Number(heat) || 0, 0, 1);
-    const cold = [27, 43, 63];
-    const mid = [86, 69, 47];
-    const hot = [127, 51, 40];
+    const light = isLightTheme();
+    const cold = light ? [229, 237, 247] : [27, 43, 63];
+    const mid = light ? [243, 229, 204] : [86, 69, 47];
+    const hot = light ? [241, 207, 198] : [127, 51, 40];
     let from;
     let to;
     let t;
@@ -579,18 +630,27 @@
 
   function ticketTags(ticket, density) {
     const m = ticket.metrics;
-    const tags = [
+    const tags = [];
+    if (ticket.profile) {
+      tags.push(["形态", ticket.profile.name]);
+      if (Number.isInteger(m.repeatCount)) tags.push(["重号", `${m.repeatCount}个`]);
+      if (Number.isInteger(m.neighborCount)) tags.push(["邻号", `${m.neighborCount}个`]);
+    }
+    tags.push(
       ["和值", m.sum],
       ["奇偶", m.oddEven],
       ["大小", m.sizeRatio],
       ["三区", m.zoneRatio],
       ["连号", m.consecutiveGroups ? `${m.consecutiveGroups}组` : "无"],
-      ["跨度", m.span],
-    ];
-    const maxTags = density >= 4 ? 2 : density === 3 ? 4 : 6;
+      ["跨度", m.span]
+    );
+    const maxTags = density >= 4 ? 3 : density === 3 ? 5 : 8;
     return tags
       .slice(0, maxTags)
-      .map(([label, value]) => `<span class="ticket-tag">${label}<b>${value}</b></span>`)
+      .map(
+        ([label, value]) =>
+          `<span class="ticket-tag ${label === "形态" ? "tag-profile" : ""}">${label}<b>${value}</b></span>`
+      )
       .join("");
   }
 
@@ -642,7 +702,7 @@
     if (animate) {
       $$(".ticket", area).forEach((ticketEl, index) => {
         ticketEl.classList.add("reveal");
-        ticketEl.style.animationDelay = `${Math.min(index * 45, 360)}ms`;
+        ticketEl.style.animationDelay = `${Math.min(index * 28, 220)}ms`;
       });
     }
 
@@ -660,7 +720,7 @@
 
   function animateBalls(scope) {
     if (REDUCED_MOTION) return;
-    const balls = $$(".ball[data-final]", scope).slice(0, 54);
+    const balls = $$(".ball[data-final]", scope).slice(0, 32);
     balls.forEach((ball, index) => {
       const final = ball.dataset.final;
       const max = Number(ball.dataset.max) || 35;
@@ -669,16 +729,15 @@
         let ticks = 0;
         const timer = window.setInterval(() => {
           ball.textContent = pad2(1 + Math.floor(Math.random() * max));
-          ball.classList.add("rolling");
-          if (++ticks >= 5) {
+          if (++ticks >= 4) {
             window.clearInterval(timer);
             ball.textContent = final;
             ball.classList.remove("rolling");
             ball.classList.add("locked");
-            window.setTimeout(() => ball.classList.remove("locked"), 520);
+            window.setTimeout(() => ball.classList.remove("locked"), 420);
           }
-        }, 46);
-      }, index * 9);
+        }, 38);
+      }, index * 7);
     });
   }
 
@@ -721,6 +780,7 @@
   function renderRadar(ticket) {
     const container = $("#radar-chart");
     if (!container) return;
+    const light = isLightTheme();
     const values = ticket
       ? [
           ticket.subscores.heat,
@@ -742,21 +802,28 @@
       const angle = -Math.PI / 2 + (i * Math.PI * 2) / count;
       return [cx + Math.cos(angle) * r, cy + Math.sin(angle) * r];
     };
+    const gridStroke = (ratio) =>
+      light
+        ? `rgba(70, 57, 38, ${ratio === 1 ? 0.18 : 0.08})`
+        : `rgba(255,255,255,${ratio === 1 ? 0.14 : 0.06})`;
     let grid = "";
     for (const ratio of [1 / 3, 2 / 3, 1]) {
       const pts = [];
       for (let i = 0; i < count; i++) pts.push(point(i, radius * ratio).map((v) => v.toFixed(2)).join(","));
-      grid += `<polygon points="${pts.join(" ")}" fill="none" stroke="rgba(255,255,255,${ratio === 1 ? 0.14 : 0.06})" stroke-width="0.8"/>`;
+      grid += `<polygon points="${pts.join(" ")}" fill="none" stroke="${gridStroke(ratio)}" stroke-width="0.9"/>`;
     }
     let spokes = "";
     for (let i = 0; i < count; i++) {
       const [x, y] = point(i, radius);
-      spokes += `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(2)}" y2="${y.toFixed(2)}" stroke="rgba(255,255,255,0.075)" stroke-width="0.8"/>`;
+      spokes += `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(2)}" y2="${y.toFixed(2)}" stroke="${light ? "rgba(70,57,38,0.1)" : "rgba(255,255,255,0.075)"}" stroke-width="0.8"/>`;
     }
     const dataPoints = values.map((value, i) => point(i, radius * clamp(value / 100, 0, 1)));
     const polygon = dataPoints.map((p) => p.map((v) => v.toFixed(2)).join(",")).join(" ");
     const dots = dataPoints
-      .map(([x, y]) => `<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="2" fill="rgba(241,223,174,0.95)"/>`)
+      .map(
+        ([x, y]) =>
+          `<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="2.1" fill="${light ? "#9b6c20" : "rgba(241,223,174,0.95)"}"/>`
+      )
       .join("");
     let axisLabels = "";
     for (let i = 0; i < count; i++) {
@@ -765,11 +832,13 @@
       axisLabels += `<text x="${x.toFixed(2)}" y="${(y + 3).toFixed(2)}" text-anchor="${anchor}" class="radar-label">${labels[i]}</text>`;
     }
     const showData = ticket ? "" : 'opacity="0"';
+    const polygonFill = light ? "rgba(181,133,49,0.2)" : "rgba(216,184,108,0.16)";
+    const polygonStroke = light ? "rgba(146,104,35,0.85)" : "rgba(216,184,108,0.9)";
     container.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="结构雷达图">
       ${grid}${spokes}
-      <polygon ${showData} points="${polygon}" fill="rgba(216,184,108,0.16)" stroke="rgba(216,184,108,0.9)" stroke-width="1.4" stroke-linejoin="round"/>
+      <polygon ${showData} points="${polygon}" fill="${polygonFill}" stroke="${polygonStroke}" stroke-width="1.5" stroke-linejoin="round"/>
       ${showData}${dots}
-      <text x="${cx}" y="${cy + 8}" text-anchor="middle" fill="rgba(216,184,108,0.17)" font-family="STKaiti,KaiTi,serif" font-size="27">衡</text>
+      <text x="${cx}" y="${cy + 8}" text-anchor="middle" fill="${light ? "rgba(146,104,35,0.22)" : "rgba(216,184,108,0.17)"}" font-family="STKaiti,KaiTi,serif" font-size="27">衡</text>
       ${axisLabels}
     </svg>`;
   }
@@ -809,7 +878,10 @@
       });
     }
     if (noteEl) {
-      noteEl.textContent = `结构分 ${ticket.score.toFixed(1)} · 和值 ${ticket.metrics.sum} · 跨度 ${ticket.metrics.span} · AC ${ticket.metrics.ac}。评分只描述分布均衡度，与中奖概率无关。`;
+      const adaptiveNote = ticket.profile
+        ? ` · ${ticket.profile.name}剧本 · 重号 ${ticket.metrics.repeatCount ?? "—"} / 目标 ${ticket.repeatTarget ?? "—"} · 邻号 ${ticket.metrics.neighborCount ?? "—"}`
+        : "";
+      noteEl.textContent = `结构分 ${ticket.score.toFixed(1)} · 和值 ${ticket.metrics.sum} · 跨度 ${ticket.metrics.span} · AC ${ticket.metrics.ac}${adaptiveNote}。评分只描述结构，与中奖概率无关。`;
     }
     renderRadar(ticket);
   }
@@ -824,6 +896,136 @@
       return;
     }
     el.textContent = `第 ${issue} 期 · ${result.meta.strategyName} · ${formatTime(result.meta.generatedAt)}`;
+  }
+
+  function currentAnalysis() {
+    return state.results[state.game]?.meta?.analysis || null;
+  }
+
+  function renderAdaptiveBar() {
+    const bar = $("#adaptive-bar");
+    if (!bar) return;
+    const analysis = currentAnalysis();
+    if (!analysis) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const regime = $("#adaptive-regime");
+    const summary = $("#adaptive-summary");
+    const metrics = $("#adaptive-metrics");
+    if (regime) regime.textContent = analysis.regime;
+    const lastRelation = analysis.lastDraw?.main?.length
+      ? `上期 ${analysis.lastDraw.issue} 期 · 重号 ${analysis.repeat.last} 个`
+      : "";
+    if (summary) {
+      summary.textContent = `${lastRelation} · 专家校准 ${analysis.performance.evaluated} 期`;
+    }
+    if (metrics) {
+      const topExpert = analysis.experts[0];
+      metrics.innerHTML = [
+        ["重号目标", `${analysis.repeat.target} 个`],
+        ["和值中枢", `${analysis.sum.center}`],
+        ["主专家", topExpert ? `${topExpert.name} ${topExpert.weight}%` : "—"],
+      ]
+        .map(
+          ([label, value]) =>
+            `<span class="adaptive-chip">${label}<b>${value}</b></span>`
+        )
+        .join("");
+    }
+  }
+
+  function renderAdaptiveModal() {
+    const container = $("#adaptive-report");
+    const subtitle = $("#adaptive-modal-desc");
+    if (!container) return;
+    const analysis = currentAnalysis();
+    if (!analysis) {
+      if (subtitle) subtitle.textContent = "当前是固定策略模式。切换到「天机自适应」后，这里会显示历史校准与动态权重。";
+      container.innerHTML = `<div class="lab-placeholder"><span class="lab-compass">◈</span><p>先完成一次天机自适应推演，这里会显示完整的分析过程。</p></div>`;
+      return;
+    }
+    if (subtitle) {
+      subtitle.textContent = `第 ${nextIssue()} 期 · 基于近 ${analysis.depth} 期切片校准 ${analysis.performance.evaluated} 次专家表现。`;
+    }
+    const signalHTML = analysis.signals
+      .slice(0, 6)
+      .map(
+        (signal) =>
+          `<div class="adaptive-signal" data-tone="${signal.tone}"><b>${signal.label}</b><span>${signal.detail}</span></div>`
+      )
+      .join("");
+    const expertHTML = analysis.experts
+      .map(
+        (expert) =>
+          `<div class="adaptive-expert-row"><b>${expert.name}</b><div class="adaptive-expert-track"><i style="width:${clamp(expert.weight, 2, 100)}%"></i></div><em>${expert.weight}%</em></div>`
+      )
+      .join("");
+    const lastBalls = [
+      ...(analysis.lastDraw?.main || []).map((n) => staticBall(n, mainTone())),
+      ...(analysis.lastDraw?.special?.length
+        ? ['<span class="ball-plus">+</span>', ...analysis.lastDraw.special.map((n) => staticBall(n, "blue"))]
+        : []),
+    ].join("");
+    const profiles = (state.results[state.game]?.meta?.profiles || [])
+      .map((profile) => `<span class="adaptive-profile-pill"><b>${profile.name}</b>${profile.desc}</span>`)
+      .join("");
+    const ticketProfiles = (state.results[state.game]?.tickets || [])
+      .map(
+        (ticket) =>
+          `<span class="adaptive-profile-pill"><b>${ticket.profile?.name || "主线"}</b>重号 ${ticket.metrics?.repeatCount ?? 0}/${ticket.repeatTarget ?? analysis.repeat.target} · 和值 ${ticket.metrics?.sum ?? "—"}</span>`
+      )
+      .join("");
+    container.innerHTML = `
+      <div class="adaptive-summary">
+        <div class="adaptive-summary-badge">
+          <strong>${analysis.performance.evaluated}</strong>
+          <span>期专家校准</span>
+        </div>
+        <div class="adaptive-summary-copy">
+          <h3>${analysis.regime}</h3>
+          <p>读取最新上期 ${analysis.lastDraw?.issue || "—"} 期与近 ${analysis.depth} 期数据，结合重号 ${analysis.repeat.last} 个、邻号 ${analysis.neighbor.last} 个、近十期重号均值 ${analysis.repeat.recent} 个，动态调整六类专家的权重。每注再套用不同的形态剧本，避免所有注共用同一套公式。</p>
+        </div>
+      </div>
+      <div>
+        <div class="adaptive-section-title">形态信号 <span>SIGNALS</span></div>
+        <div class="adaptive-signal-grid">${signalHTML}</div>
+      </div>
+      <div>
+        <div class="adaptive-section-title">六类专家权重 <span>EXPERT WEIGHTS</span></div>
+        <div class="adaptive-expert-list">${expertHTML}</div>
+      </div>
+      <div>
+        <div class="adaptive-section-title">本期动态目标 <span>DYNAMIC TARGETS</span></div>
+        <div class="adaptive-target-grid">
+          <div class="adaptive-target"><span>重号预期</span><strong>${analysis.repeat.target}<small> 个</small></strong></div>
+          <div class="adaptive-target"><span>和值中枢</span><strong>${analysis.sum.center}<small> ±${analysis.sum.window}</small></strong></div>
+          <div class="adaptive-target"><span>奇数目标</span><strong>${analysis.odd.target}<small> 个</small></strong></div>
+          <div class="adaptive-target"><span>邻号预期</span><strong>${analysis.neighbor.target}<small> 个</small></strong></div>
+        </div>
+      </div>
+      <div>
+        <div class="adaptive-section-title">上一期关联 <span>LAST DRAW</span></div>
+        <div class="adaptive-last-draw">
+          <div class="adaptive-last-balls">${lastBalls}</div>
+          <div class="adaptive-last-meta">最近走势：${analysis.zoneBias
+            .map((zone) => `${zone.label} ${(zone.share * 100).toFixed(0)}%`)
+            .join(" · ")}。重号预期按近十期重号均值与理论值加权，不孤立套用固定模板。</div>
+        </div>
+      </div>
+      <div>
+        <div class="adaptive-section-title">本组剧本 <span>PROFILES</span></div>
+        <div class="adaptive-profile-list">${profiles}</div>
+        <div class="adaptive-profile-list" style="margin-top:6px">${ticketProfiles}</div>
+      </div>
+      <div class="adaptive-analysis-note">这仍然是对历史统计的归纳，不是对下一期的确定性预测。自适应调整只改变号码结构与分布，不改变彩票随机开奖的概率。</div>
+    `;
+  }
+
+  function openAdaptiveAnalysis() {
+    renderAdaptiveModal();
+    openModal($("#modal-adaptive"));
   }
 
   function renderAnalysis() {
@@ -909,7 +1111,7 @@
       .join("");
     const last = points[points.length - 1];
     const lastLabel = last
-      ? `<text x="${last.x - 4}" y="${last.y - 8}" text-anchor="end" fill="rgba(241,223,174,0.85)" font-family="Bahnschrift,Consolas,monospace" font-size="9">${last.value}</text>`
+      ? `<text x="${last.x - 4}" y="${last.y - 8}" text-anchor="end" fill="${isLightTheme() ? "#8a5c18" : "rgba(241,223,174,0.85)"}" font-family="Bahnschrift,Consolas,monospace" font-size="9">${last.value}</text>`
       : "";
 
     chart.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="none" role="img" aria-label="近 ${count} 期${labels.label}走势图">
@@ -1125,6 +1327,7 @@
       showLoading();
       renderReport();
     }
+    renderAdaptiveBar();
     renderAnalysis();
     hideTrendTip();
     persistSettings();
@@ -1182,7 +1385,8 @@
         renderTickets(true);
         renderReport();
         renderStageMeta();
-        renderAnalysis();
+        renderAdaptiveBar();
+        if ($("#modal-adaptive")?.classList.contains("is-open")) renderAdaptiveModal();
         persistSettings();
         if (manual && result.meta.relaxed > 0) {
           toast("杀号较多，已自动放宽部分结构过滤");
@@ -1824,16 +2028,21 @@
   function startSky() {
     const canvas = $("#sky");
     if (!canvas) return;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: true });
     let width = 0;
     let height = 0;
     let dpr = 1;
     let stars = [];
     let dust = [];
     let raf = 0;
+    let running = false;
+
+    function themeIsDark() {
+      return document.documentElement.dataset.theme === "dark";
+    }
 
     function resize() {
-      dpr = Math.min(2, window.devicePixelRatio || 1);
+      dpr = Math.min(1.5, window.devicePixelRatio || 1);
       width = window.innerWidth;
       height = window.innerHeight;
       canvas.width = Math.round(width * dpr);
@@ -1841,27 +2050,30 @@
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      stars = Array.from({ length: 90 }, () => ({
+      stars = Array.from({ length: 52 }, () => ({
         x: Math.random() * width,
         y: Math.random() * height,
-        r: Math.random() * 1.1 + 0.25,
-        alpha: Math.random() * 0.45 + 0.12,
-        speed: Math.random() * 0.07 + 0.015,
+        r: Math.random() * 1.0 + 0.25,
+        alpha: Math.random() * 0.4 + 0.1,
+        speed: Math.random() * 0.05 + 0.012,
         phase: Math.random() * Math.PI * 2,
       }));
-      dust = Array.from({ length: 20 }, () => ({
+      dust = Array.from({ length: 12 }, () => ({
         x: Math.random() * width,
         y: Math.random() * height,
-        r: Math.random() * 1.6 + 0.5,
-        alpha: Math.random() * 0.2 + 0.04,
-        speed: Math.random() * 0.12 + 0.03,
+        r: Math.random() * 1.5 + 0.5,
+        alpha: Math.random() * 0.16 + 0.03,
+        speed: Math.random() * 0.08 + 0.02,
         phase: Math.random() * Math.PI * 2,
       }));
       draw(performance.now(), false);
+      sync();
     }
 
     function draw(time, animate) {
+      if (!width || !height) return;
       ctx.clearRect(0, 0, width, height);
+      if (!themeIsDark()) return;
       for (const star of stars) {
         const twinkle = 0.68 + Math.sin(time * 0.001 + star.phase) * 0.32;
         ctx.beginPath();
@@ -1894,24 +2106,36 @@
     }
 
     function loop(time) {
+      if (!running) return;
+      if (!themeIsDark() || document.hidden) {
+        running = false;
+        return;
+      }
       draw(time, true);
       raf = requestAnimationFrame(loop);
     }
 
-    resize();
-    window.addEventListener("resize", resize, { passive: true });
-    if (!REDUCED_MOTION) {
-      cancelAnimationFrame(raf);
+    function startLoop() {
+      if (running || REDUCED_MOTION || !themeIsDark() || document.hidden) return;
+      running = true;
       raf = requestAnimationFrame(loop);
     }
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) {
-        cancelAnimationFrame(raf);
-      } else if (!REDUCED_MOTION) {
-        cancelAnimationFrame(raf);
-        raf = requestAnimationFrame(loop);
-      }
-    });
+
+    function stopLoop() {
+      running = false;
+      cancelAnimationFrame(raf);
+      draw(performance.now(), false);
+    }
+
+    function sync() {
+      if (themeIsDark() && !REDUCED_MOTION && !document.hidden) startLoop();
+      else stopLoop();
+    }
+
+    window.__syncSkyTheme = sync;
+    resize();
+    window.addEventListener("resize", resize, { passive: true });
+    document.addEventListener("visibilitychange", sync);
   }
 
   /* --------------------------------- Clock --------------------------------- */
@@ -1973,6 +2197,7 @@
       const value = Number(select.value);
       state.windowSize = value;
       updateFoot();
+      renderAnalysis();
       persistSettings();
       requestGenerate(120);
     });
@@ -2004,6 +2229,8 @@
     $("#btn-copy")?.addEventListener("click", () => copyPlain(currentText()));
     $("#btn-save")?.addEventListener("click", saveCurrent);
     $("#btn-export")?.addEventListener("click", downloadImage);
+    $("#btn-theme")?.addEventListener("click", toggleTheme);
+    $("#btn-adaptive-detail")?.addEventListener("click", openAdaptiveAnalysis);
 
     $("#ticket-area")?.addEventListener("click", (event) => {
       const ticket = event.target.closest(".ticket");
@@ -2186,6 +2413,7 @@
       loadSettings();
       state.saved = loadSaved();
       document.documentElement.dataset.game = state.game;
+      applyTheme(state.theme, { refresh: false, persist: false });
       updateNav();
       renderStrategies();
       renderPickChips();
@@ -2221,6 +2449,9 @@
         getStats,
         nextIssue,
         currentText,
+        toggleTheme,
+        openAdaptiveAnalysis,
+        analyzeAdaptive: () => currentAnalysis(),
       };
     } catch (error) {
       console.error(error);
