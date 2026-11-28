@@ -17,10 +17,13 @@ const chrome = spawn("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let page;
+const expectedHost = new globalThis.URL(URL).host;
 for (let i = 0; i < 80; i++) {
   try {
     const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
-    page = list.find((item) => item.type === "page" && item.url !== "about:blank");
+    page = list.find(
+      (item) => item.type === "page" && decodeURIComponent(item.url).includes(expectedHost)
+    );
     if (page) break;
   } catch {}
   await sleep(250);
@@ -65,8 +68,12 @@ async function evaluate(expression, awaitPromise = false) {
 
 await call("Runtime.enable");
 for (let i = 0; i < 50; i++) {
-  const ready = await evaluate("document.documentElement.dataset.ready || ''");
-  if (ready === "1") break;
+  try {
+    const ready = await evaluate("document.documentElement?.dataset.ready || ''");
+    if (ready === "1") break;
+  } catch {
+    // 页面导航过渡期，稍后重试
+  }
   await sleep(200);
 }
 await sleep(2200);
