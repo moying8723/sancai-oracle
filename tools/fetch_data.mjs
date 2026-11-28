@@ -13,6 +13,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+let previousData = null;
+try {
+  previousData = JSON.parse(await fs.readFile(path.join(ROOT, "data.json"), "utf8"));
+} catch {
+  previousData = null;
+}
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
 const REFERER = "https://kaijiang.500.com/";
@@ -270,7 +276,18 @@ for (const stats of Object.values(pageStats)) {
 }
 for (const [key, draws] of Object.entries({ dlt, ssq, kl8 })) {
   const latest = draws[draws.length - 1];
-  Object.assign(latest, pageStats[key]);
+  const stats = pageStats[key];
+  const previousLatest = previousData?.games?.[key]?.draws?.at(-1);
+  // 上游开奖页有时会比 XML 晚几分钟更新。若还是同一期，保留上一次已抓到的
+  // 奖池/销量/头奖，避免把“详情未更新”覆盖成空值或 0。
+  if (previousLatest && previousLatest.issue === latest.issue) {
+    for (const field of ["pool", "sales", "firstPrizeCount", "firstPrize"]) {
+      if (stats[field] === null && previousLatest[field] !== null && previousLatest[field] !== undefined) {
+        stats[field] = previousLatest[field];
+      }
+    }
+  }
+  Object.assign(latest, stats);
 }
 
 const lastDate = (draws) => draws[draws.length - 1].date;
