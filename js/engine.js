@@ -69,7 +69,12 @@
   };
 
   const STRATEGIES = {
-    balanced: { key: "balanced", name: "天机均衡", en: "BALANCE", desc: "冷热、遗漏、关联多维平衡" },
+    adaptive: {
+      key: "adaptive",
+      name: "天机自适应",
+      en: "ADAPTIVE",
+      desc: "读取上期与近期形态，自校准专家权重",
+    },
     hot: { key: "hot", name: "热号追击", en: "HOT TRACK", desc: "跟随近期高频与活跃号码" },
     cold: { key: "cold", name: "冷号回补", en: "COLD RETURN", desc: "关注长期缺席的遗漏号码" },
     golden: { key: "golden", name: "黄金分割", en: "GOLDEN RATIO", desc: "按黄金比例在区间内错落分布" },
@@ -88,6 +93,38 @@
     const set = new Set(a);
     return b.reduce((count, n) => count + (set.has(n) ? 1 : 0), 0);
   };
+
+  function neighborSet(numbers, max) {
+    const source = new Set(numbers);
+    const result = new Set();
+    for (const n of numbers) {
+      for (const delta of [-1, 1]) {
+        const neighbor = n + delta;
+        if (neighbor >= 1 && neighbor <= max && !source.has(neighbor)) result.add(neighbor);
+      }
+    }
+    return result;
+  }
+
+  /** 把任意正数数组归一化为概率；用于给专家分配权重 */
+  function normalizeWeights(weights, floor = 0.02) {
+    const keys = Object.keys(weights);
+    let total = 0;
+    for (const key of keys) {
+      weights[key] = Math.max(floor, Number(weights[key]) || 0);
+      total += weights[key];
+    }
+    for (const key of keys) weights[key] /= total || 1;
+    return weights;
+  }
+
+  function weightedPickByScores(items, scores, count) {
+    return [...items]
+      .sort((a, b) => (scores[b.n] || 0) - (scores[a.n] || 0) || a.n - b.n)
+      .slice(0, count)
+      .map((item) => item.n)
+      .sort((a, b) => a - b);
+  }
 
   /** mulberry32：轻量、可复现的伪随机数生成器 */
   function makeRng(seed) {
@@ -221,6 +258,7 @@
     }
 
     const latestSet = new Set(latestNumbers);
+    const latestNeighbors = neighborSet(latestNumbers, max);
     const rawSynergy = new Array(max + 1).fill(0);
     let maxSynergy = 0;
     for (let n = 1; n <= max; n++) {
@@ -257,6 +295,7 @@
         recentNorm: round(recentNorm, 4),
         synergy: round(synergy, 4),
         isLatest: latestSet.has(n),
+        isNeighbor: latestNeighbors.has(n),
         zone: zoneOf(n, max),
       });
     }
@@ -287,9 +326,21 @@
       return sorted[sorted.length - 1] - sorted[0];
     });
     const oddCounts = window.map((d) => d.main.filter((n) => n % 2 === 1).length);
+    const bigCounts = window.map((d) => d.main.filter((n) => n > cfg.main.max / 2).length);
     const repeats = [];
+    const neighbors = [];
+    const newCounts = [];
     for (let i = 1; i < window.length; i++) {
-      repeats.push(intersectionCount(window[i - 1].main, window[i].main));
+      const previous = window[i - 1].main;
+      const intersection = intersectionCount(previous, window[i].main);
+      repeats.push(intersection);
+      const neighborCandidates = neighborSet(previous, cfg.main.max);
+      neighbors.push(window[i].main.filter((n) => neighborCandidates.has(n)).length);
+      const seen = new Set();
+      for (let j = Math.max(0, i - 5); j < i; j++) {
+        for (const n of window[j].main) seen.add(n);
+      }
+      newCounts.push(window[i].main.filter((n) => !seen.has(n)).length);
     }
     const meanSum = average(sums);
     const stdSum = Math.sqrt(average(sums.map((v) => (v - meanSum) ** 2))) || 1;
@@ -297,16 +348,31 @@
     for (const draw of window) {
       for (const n of draw.main) zoneTotals[zoneOf(n, cfg.main.max)]++;
     }
+    const recentCount = Math.min(10, window.length);
+    const recentSums = sums.slice(-recentCount);
+    const previousSums = sums.slice(-recentCount * 2, -recentCount);
     return {
       sums,
       spans,
       oddCounts,
+      bigCounts,
       repeats,
+      neighbors,
+      newCounts,
       meanSum: round(meanSum, 2),
       stdSum: round(stdSum, 2),
       meanSpan: round(average(spans), 2),
       meanOdd: round(average(oddCounts), 2),
+      meanBig: round(average(bigCounts), 2),
       repeatAvg: round(average(repeats), 2),
+      neighborAvg: round(average(neighbors), 2),
+      newAvg: round(average(newCounts), 2),
+      recentSumMean: round(average(recentSums), 2),
+      previousSumMean: round(average(previousSums), 2),
+      recentRepeatMean: round(average(repeats.slice(-recentCount)), 2),
+      recentNeighborMean: round(average(neighbors.slice(-recentCount)), 2),
+      lastRepeat: repeats.at(-1) ?? 0,
+      lastNeighbor: neighbors.at(-1) ?? 0,
       zoneTotals,
     };
   }
@@ -526,6 +592,681 @@
     }
   }
 
+  /* ======================================================================
+   * 自适应引擎
+   * 1. 读取上期重号/邻号、近 10 期和值、奇偶、遗漏、区间等形态；
+   * 2. 用最近若干期的历史切片评估六类统计专家的命中表现；
+   * 3. 按“近期表现 + 当前形态”动态分配专家权重；
+   * 4. 每注使用不同的形态剧本（主线/顺势/回归/补冷/共振/分散），
+   *    并动态设定重号、和值、奇偶目标，避免所有注共用一套公式。
+   * 它仍然只是历史统计，不改变随机开奖的概率。
+   * ====================================================================== */
+
+  const EXPERT_PRIORS = {
+    momentum: { name: "动量", prior: 0.22 },
+    omission: { name: "遗漏", prior: 0.2 },
+    synergy: { name: "共现", prior: 0.18 },
+    repeat: { name: "重邻", prior: 0.16 },
+    balance: { name: "均衡", prior: 0.14 },
+    random: { name: "随机", prior: 0.1 },
+  };
+
+  function buildExpertScores(zone) {
+    const scores = {
+      momentum: {},
+      omission: {},
+      synergy: {},
+      repeat: {},
+      balance: {},
+      random: {},
+    };
+    for (const item of zone.list) {
+      scores.momentum[item.n] = item.heat * 0.64 + item.recentNorm * 0.36;
+      scores.omission[item.n] = item.overdue * 0.82 + (1 - item.heat) * 0.18;
+      scores.synergy[item.n] = item.synergy * 0.82 + item.heat * 0.18;
+      scores.repeat[item.n] = item.isLatest ? 1 : item.isNeighbor ? 0.7 : 0.04;
+      scores.balance[item.n] =
+        0.44 +
+        0.4 * (1 - Math.abs(item.heat - 0.5) * 2) +
+        0.16 * (1 - Math.abs(item.recentNorm - 0.5) * 2);
+      scores.random[item.n] = 0.5;
+    }
+    return scores;
+  }
+
+  /**
+   * 用“当期开奖前”的历史切片，评估每个专家 top-k 的实际命中。
+   * 这是时间序列上的自我校准，而不是拿未来数据假装预测。
+   */
+  function evaluateExperts(game, draws, windowSize, mainPick, depth = 8) {
+    const cfg = GAMES[game];
+    const totals = {};
+    const specialTotals = {};
+    for (const key of Object.keys(EXPERT_PRIORS)) {
+      totals[key] = 0;
+      specialTotals[key] = 0;
+    }
+    let evaluated = 0;
+    let specialEvaluated = 0;
+    const count = Math.min(depth, Math.max(0, draws.length - 30));
+    const start = draws.length - count;
+    for (let i = start; i < draws.length; i++) {
+      const history = draws.slice(0, i);
+      if (history.length < 20) continue;
+      const prefix = prepare(game, history, windowSize);
+      const actualMain = draws[i].main;
+      const mainScores = buildExpertScores(prefix.main);
+      for (const key of Object.keys(EXPERT_PRIORS)) {
+        const top = weightedPickByScores(prefix.main.list, mainScores[key], mainPick);
+        totals[key] += intersectionCount(top, actualMain);
+      }
+      evaluated++;
+      if (cfg.special && draws[i].special?.length) {
+        const specialScores = buildExpertScores(prefix.special);
+        for (const key of Object.keys(EXPERT_PRIORS)) {
+          const top = weightedPickByScores(
+            prefix.special.list,
+            specialScores[key],
+            cfg.special.pick
+          );
+          specialTotals[key] += intersectionCount(top, draws[i].special);
+        }
+        specialEvaluated++;
+      }
+    }
+    const expectedMain = (mainPick * cfg.main.observed) / cfg.main.max;
+    const expectedSpecial = cfg.special
+      ? (cfg.special.pick * cfg.special.observed) / cfg.special.max
+      : 0;
+    return {
+      evaluated,
+      specialEvaluated,
+      main: Object.fromEntries(
+        Object.entries(totals).map(([key, value]) => [
+          key,
+          evaluated ? value / evaluated : expectedMain,
+        ])
+      ),
+      special: Object.fromEntries(
+        Object.entries(specialTotals).map(([key, value]) => [
+          key,
+          specialEvaluated ? value / specialEvaluated : expectedSpecial,
+        ])
+      ),
+      expectedMain,
+      expectedSpecial,
+    };
+  }
+
+  function buildAdaptiveProfiles(pick) {
+    const maxRepeat = Math.max(1, Math.ceil(pick * 0.55));
+    return [
+      {
+        key: "primary",
+        name: "主线",
+        desc: "尊重当前形态，平衡推进",
+        boost: {},
+        repeatBias: 0,
+        sumBias: 0,
+        oddBias: 0,
+        neighborBias: 0.08,
+        maxRepeat,
+      },
+      {
+        key: "momentum",
+        name: "顺势",
+        desc: "放大近 10 期的动量与热区",
+        boost: { momentum: 0.14, repeat: 0.04 },
+        repeatBias: 0.8,
+        sumBias: 0.18,
+        oddBias: 0.2,
+        neighborBias: 0.08,
+        maxRepeat,
+      },
+      {
+        key: "reversion",
+        name: "回归",
+        desc: "让和值与奇偶向中枢回拉",
+        boost: { balance: 0.12, omission: 0.05 },
+        repeatBias: -0.8,
+        sumBias: -0.33,
+        oddBias: -0.25,
+        neighborBias: 0.06,
+        maxRepeat,
+      },
+      {
+        key: "omission",
+        name: "补冷",
+        desc: "关注遗漏蓄压与冷区补位",
+        boost: { omission: 0.17, balance: 0.04 },
+        repeatBias: -0.45,
+        sumBias: -0.08,
+        oddBias: 0.1,
+        neighborBias: 0.04,
+        maxRepeat,
+      },
+      {
+        key: "synergy",
+        name: "共振",
+        desc: "跟踪上期共现与邻号关系",
+        boost: { synergy: 0.16, repeat: 0.08 },
+        repeatBias: 0.4,
+        sumBias: 0,
+        oddBias: -0.1,
+        neighborBias: 0.16,
+        maxRepeat,
+      },
+      {
+        key: "spread",
+        name: "分散",
+        desc: "拉宽三区结构，避免号码扎堆",
+        boost: { random: 0.1, balance: 0.09 },
+        repeatBias: -0.55,
+        sumBias: -0.12,
+        oddBias: 0.15,
+        neighborBias: 0.04,
+        maxRepeat,
+      },
+    ];
+  }
+
+  function analyzeAdaptive(game, draws, stats, pick, windowSize, depth = 8) {
+    const cfg = stats.cfg;
+    const zone = stats.main;
+    const structural = stats.structural;
+    const max = cfg.main.max;
+    const observed = cfg.main.observed;
+    const latest = stats.latest;
+    const window = stats.window;
+    const previous = window.length > 1 ? window[window.length - 2] : null;
+    const recent = window.slice(-10);
+    const theory = analyticSum(max, pick);
+    const sumScale = pick / observed;
+    const recentSumScaled = structural.recentSumMean * sumScale;
+    const sumZ = (recentSumScaled - theory.mean) / (theory.sd || 1);
+    const sumCenter = clamp(
+      theory.mean + (recentSumScaled - theory.mean) * 0.42,
+      theory.mean - theory.sd * 2,
+      theory.mean + theory.sd * 2
+    );
+    const sumWindow = theory.sd * (1.08 + Math.min(0.3, Math.abs(sumZ) * 0.12));
+    const recentOddRatio = observed
+      ? average(recent.map((draw) => draw.main.filter((n) => n % 2 === 1).length)) / observed
+      : 0.5;
+    const recentBigRatio = observed
+      ? average(recent.map((draw) => draw.main.filter((n) => n > max / 2).length)) / observed
+      : 0.5;
+    const oddTarget = clamp(pick * (0.25 + recentOddRatio * 0.5), 0, pick);
+    const bigTarget = clamp(pick * (0.25 + recentBigRatio * 0.5), 0, pick);
+    const repeatExpectedFull = (observed * observed) / max;
+    const repeatMean = structural.recentRepeatMean;
+    const repeatLift = repeatMean - repeatExpectedFull;
+    const repeatTargetFull = clamp(repeatExpectedFull + repeatLift * 0.45, 0, observed * 0.68);
+    const repeatTarget = clamp(Math.round(repeatTargetFull * sumScale), 0, Math.max(1, Math.ceil(pick * 0.55)));
+    const neighborExpectedFull = observed * 0.17;
+    const neighborMean = structural.recentNeighborMean;
+    const neighborTarget = clamp(
+      Math.round(neighborMean * sumScale + (neighborMean - neighborExpectedFull) * 0.2),
+      0,
+      Math.max(1, Math.ceil(pick * 0.5))
+    );
+    const overdueCount = zone.list.filter((item) => item.overdue >= 0.6).length;
+    const hotFocus = zone.hotRanked.slice(0, Math.max(3, Math.round(max * 0.12)));
+    const hotZ = average(hotFocus.map((item) => item.z));
+    const zoneRecentCounts = [0, 0, 0];
+    for (const draw of recent) {
+      for (const n of draw.main) zoneRecentCounts[zoneOf(n, max)]++;
+    }
+    const zoneRecentTotal = sum(zoneRecentCounts) || 1;
+    const zoneBias = zoneRecentCounts.map((value, index) => ({
+      index,
+      label: ["一区", "二区", "三区"][index],
+      share: value / zoneRecentTotal,
+    }));
+    const dominantZone = [...zoneBias].sort((a, b) => b.share - a.share)[0];
+    const lastRepeat = previous ? intersectionCount(previous.main, latest.main) : 0;
+    const lastNeighbors = previous
+      ? latest.main.filter((n) => neighborSet(previous.main, max).has(n)).length
+      : 0;
+
+    const repeatSignal = {
+      key: "repeat",
+      label: repeatLift > 0.22 ? "重号偏热" : repeatLift < -0.22 ? "重号偏冷" : "重号常态",
+      detail: `近 10 期平均 ${repeatMean.toFixed(1)} 个重号 · 理论约 ${repeatExpectedFull.toFixed(1)} 个`,
+      tone: repeatLift > 0.22 ? "hot" : repeatLift < -0.22 ? "cold" : "neutral",
+    };
+    const sumSignal = {
+      key: "sum",
+      label: sumZ > 0.48 ? "和值高位" : sumZ < -0.48 ? "和值低位" : "和值居中",
+      detail: `近 10 期折算和值 ${recentSumScaled.toFixed(0)} · 理论中枢 ${theory.mean.toFixed(0)}`,
+      tone: sumZ > 0.48 ? "hot" : sumZ < -0.48 ? "cold" : "neutral",
+    };
+    const overdueSignal = {
+      key: "omission",
+      label: overdueCount > max * 0.24 ? "遗漏蓄压" : "遗漏平稳",
+      detail: `${overdueCount} 个号码处于高遗漏区 · 关注补位节奏`,
+      tone: overdueCount > max * 0.24 ? "hot" : "neutral",
+    };
+    const hotSignal = {
+      key: "heat",
+      label: hotZ > 0.55 ? "热号集中" : "冷热均衡",
+      detail: `热区头部 z 值 ${hotZ.toFixed(2)} · 不做单边追热`,
+      tone: hotZ > 0.55 ? "hot" : "neutral",
+    };
+    const zoneSignal = {
+      key: "zone",
+      label: `${dominantZone.label}偏热`,
+      detail: `近 10 期三区占比 ${zoneBias.map((z) => `${z.label} ${(z.share * 100).toFixed(0)}%`).join(" · ")}`,
+      tone: "neutral",
+    };
+    const neighborSignal = {
+      key: "neighbor",
+      label: neighborMean > neighborExpectedFull + 0.35 ? "邻号活跃" : "邻号常态",
+      detail: `近 10 期平均 ${neighborMean.toFixed(1)} 个邻号 · 上期邻号 ${lastNeighbors} 个`,
+      tone: neighborMean > neighborExpectedFull + 0.35 ? "hot" : "neutral",
+    };
+    const signals = [repeatSignal, sumSignal, overdueSignal, hotSignal, zoneSignal, neighborSignal];
+
+    const evaluation = evaluateExperts(game, draws, windowSize, pick, depth);
+    const prior = {};
+    for (const [key, meta] of Object.entries(EXPERT_PRIORS)) {
+      prior[key] = meta.prior;
+    }
+    if (repeatLift > 0.15) prior.repeat += 0.07;
+    if (repeatLift < -0.2) prior.repeat -= 0.03;
+    if (overdueCount > max * 0.24) prior.omission += 0.07;
+    if (hotZ > 0.55) prior.momentum += 0.06;
+    if (Math.abs(sumZ) > 0.5) prior.balance += 0.04;
+    if (neighborMean > neighborExpectedFull + 0.35) prior.repeat += 0.03;
+    for (const key of Object.keys(prior)) {
+      const lift = evaluation.main[key] - evaluation.expectedMain;
+      prior[key] *= Math.exp(clamp(lift / 0.32, -1.1, 1.1));
+    }
+    const performanceWeights = normalizeWeights(prior, 0.035);
+    // 8 期小样本校准有噪声，和中性先验做 60/40 混合，避免某个专家权重过度集中。
+    const neutralWeights = normalizeWeights(
+      Object.fromEntries(Object.entries(EXPERT_PRIORS).map(([key, meta]) => [key, meta.prior])),
+      0.035
+    );
+    const expertWeights = normalizeWeights(
+      Object.fromEntries(
+        Object.keys(EXPERT_PRIORS).map((key) => [
+          key,
+          performanceWeights[key] * 0.6 + neutralWeights[key] * 0.4,
+        ])
+      ),
+      0.035
+    );
+    const experts = Object.entries(expertWeights)
+      .map(([key, weight]) => ({
+        key,
+        name: EXPERT_PRIORS[key].name,
+        weight: round(weight * 100, 1),
+        performance: round(evaluation.main[key], 2),
+        expected: round(evaluation.expectedMain, 2),
+      }))
+      .sort((a, b) => b.weight - a.weight);
+
+    const specialWeights = normalizeWeights(
+      {
+        momentum: 0.34,
+        omission: 0.25,
+        synergy: 0.28,
+        random: 0.13,
+      },
+      0.03
+    );
+    const mainScores = buildExpertScores(zone);
+    const specialScores = stats.special ? buildExpertScores(stats.special) : null;
+    const mixedScore = (n) =>
+      Object.entries(expertWeights).reduce(
+        (total, [key, weight]) => total + (mainScores[key][n] || 0) * weight,
+        0
+      );
+    const focus = zone.list
+      .map((item) => ({ n: item.n, score: mixedScore(item.n) }))
+      .sort((a, b) => b.score - a.score || a.n - b.n)
+      .slice(0, Math.min(10, max))
+      .map((item) => item.n);
+
+    return {
+      game,
+      pick,
+      depth,
+      evaluated: evaluation.evaluated,
+      regime: signals
+        .filter((signal) => !["重号常态", "和值居中", "遗漏平稳", "冷热均衡", "邻号常态"].includes(signal.label))
+        .slice(0, 2)
+        .map((signal) => signal.label)
+        .join(" · ") || "结构常态",
+      signals,
+      experts,
+      expertWeights,
+      mainScores,
+      specialScores,
+      specialWeights,
+      performance: {
+        evaluated: evaluation.evaluated,
+        specialEvaluated: evaluation.specialEvaluated,
+        expectedMain: round(evaluation.expectedMain, 2),
+        expectedSpecial: round(evaluation.expectedSpecial, 2),
+      },
+      repeat: {
+        expected: round(repeatExpectedFull, 2),
+        recent: round(repeatMean, 2),
+        target: repeatTarget,
+        targetFull: round(repeatTargetFull, 2),
+        last: lastRepeat,
+      },
+      sum: {
+        recent: round(recentSumScaled, 1),
+        theory: round(theory.mean, 1),
+        center: round(sumCenter, 1),
+        window: round(sumWindow, 1),
+        z: round(sumZ, 2),
+      },
+      odd: { recentRatio: round(recentOddRatio, 3), target: round(oddTarget, 1) },
+      big: { recentRatio: round(recentBigRatio, 3), target: round(bigTarget, 1) },
+      neighbor: { recent: round(neighborMean, 2), expected: round(neighborExpectedFull, 2), target: neighborTarget, last: lastNeighbors },
+      zoneBias: zoneBias.map((z) => ({ ...z, share: round(z.share, 3) })),
+      focus,
+      lastDraw: {
+        issue: latest.issue,
+        date: latest.date,
+        main: [...latest.main],
+        special: [...(latest.special || [])],
+      },
+      signals,
+    };
+  }
+
+  function makeAdaptiveProfilePlan(analysis, profile, rng, pick) {
+    const repeatTarget = clamp(
+      Math.round(analysis.repeat.target + profile.repeatBias + (rng() - 0.5) * 0.9),
+      0,
+      profile.maxRepeat
+    );
+    const reversionZone = profile.key === "reversion" || profile.key === "spread";
+    const zoneWeights = analysis.zoneBias.map((zone) => {
+      const deviation = zone.share - 1 / 3;
+      return 1 + deviation * (reversionZone ? -0.7 : profile.key === "primary" ? 0.24 : 0.4);
+    });
+    const sumCenter = clamp(
+      analysis.sum.center + profile.sumBias * analysis.sum.window + (rng() - 0.5) * analysis.sum.window * 0.28,
+      analysis.sum.theory - analysis.sum.window * 1.45,
+      analysis.sum.theory + analysis.sum.window * 1.45
+    );
+    const oddTarget = clamp(
+      Math.round(analysis.odd.target + profile.oddBias + (rng() - 0.5) * 0.7),
+      0,
+      pick
+    );
+    const bigTarget = clamp(
+      Math.round(analysis.big.target + (profile.oddBias || 0) * 0.35 + (rng() - 0.5) * 0.6),
+      0,
+      pick
+    );
+    return {
+      profile,
+      repeatTarget,
+      sumCenter,
+      sumWindow: analysis.sum.window * (profile.key === "spread" ? 1.16 : 1),
+      oddTarget,
+      bigTarget,
+      maxConsecutive: profile.key === "spread" ? (pick >= 8 ? 2 : 1) : 1,
+      repeatWeight: repeatTarget > 0 ? 0.16 + repeatTarget * 0.07 : -0.28,
+      neighborWeight: 0.05 + (profile.neighborBias || 0),
+      zoneWeights,
+    };
+  }
+
+  function mixExpertWeights(baseWeights, profile, rng) {
+    const mixed = {};
+    for (const [key, weight] of Object.entries(baseWeights)) {
+      mixed[key] = weight * (0.82 + rng() * 0.36) + (profile.boost[key] || 0);
+    }
+    return normalizeWeights(mixed, 0.03);
+  }
+
+  function sampleAdaptiveZone(zone, pickCount, scores, weights, rng, excludedSet, plan) {
+    if (!zone) return [];
+    const available = [];
+    for (let n = 1; n <= zone.max; n++) if (!excludedSet.has(n)) available.push(n);
+    if (available.length < pickCount) throw new Error("可杀号数量不足，请清除部分杀号后重试");
+    let guard = 0;
+    while (guard++ < 120) {
+      const weightsByNumber = new Array(zone.max + 1).fill(0);
+      for (const item of zone.list) {
+        if (excludedSet.has(item.n)) continue;
+        let mix = 0;
+        for (const [key, weight] of Object.entries(weights)) {
+          mix += (scores[key][item.n] || 0) * weight;
+        }
+        let w = 0.14 + mix * 2.35 + rng() * 0.12;
+        if (plan) {
+          if (item.isLatest) w += plan.repeatWeight;
+          if (item.isNeighbor) w += plan.neighborWeight;
+          if (plan.zoneWeights) w += (plan.zoneWeights[item.zone] - 1) * 0.52;
+        }
+        weightsByNumber[item.n] = Math.max(0.01, w);
+      }
+      const picked = weightedSample(weightsByNumber, pickCount, rng);
+      if (picked.length === pickCount) return picked;
+    }
+    return available.slice(0, pickCount).sort((a, b) => a - b);
+  }
+
+  function passesAdaptiveFilters(metrics, filters, pick, max, plan) {
+    if (pick < 4) return true;
+    const repeatTolerance = plan.repeatTarget === 0 ? 1 : 1;
+    if (Math.abs(metrics.repeatCount - plan.repeatTarget) > repeatTolerance) return false;
+    if (filters) {
+      if (filters.odd) {
+        const tolerance = Math.max(1, Math.round(pick * 0.16));
+        if (Math.abs(metrics.odd - plan.oddTarget) > tolerance) return false;
+      }
+      if (filters.size) {
+        const tolerance = Math.max(1, Math.round(pick * 0.16));
+        if (Math.abs(metrics.big - plan.bigTarget) > tolerance) return false;
+      }
+      if (filters.sum) {
+        if (Math.abs(metrics.sum - plan.sumCenter) > plan.sumWindow * 1.08) return false;
+      }
+      if (filters.consecutive) {
+        if (metrics.consecutiveGroups > plan.maxConsecutive) return false;
+      }
+      if (filters.coverage) {
+        const occupied = metrics.zones.filter((v) => v > 0).length;
+        const required = pick >= 5 ? 3 : 2;
+        if (occupied < required) return false;
+        if (metrics.zones.some((v) => v > pick * 0.64)) return false;
+      }
+    }
+    return true;
+  }
+
+  function adaptiveObjective(candidate, plan, scores, weights) {
+    const fit =
+      candidate.main.reduce((total, n) => {
+        let mix = 0;
+        for (const [key, weight] of Object.entries(weights)) mix += (scores[key][n] || 0) * weight;
+        return total + mix;
+      }, 0) / candidate.main.length;
+    const structure = candidate.score / 100;
+    const sumFit = Math.exp(
+      -0.5 * ((candidate.metrics.sum - plan.sumCenter) / Math.max(1, plan.sumWindow)) ** 2
+    );
+    const repeatFit =
+      1 - Math.abs(candidate.metrics.repeatCount - plan.repeatTarget) / (plan.repeatTarget + 1.2);
+    return (
+      fit * 0.34 +
+      structure * 0.24 +
+      sumFit * 0.2 +
+      clamp(repeatFit, 0, 1) * 0.16 +
+      0.06
+    );
+  }
+
+  function adaptivePublicAnalysis(analysis) {
+    const { mainScores, specialScores, specialWeights, expertWeights, ...publicPart } = analysis;
+    return publicPart;
+  }
+
+  function generateAdaptive(options, stats) {
+    const {
+      game,
+      draws,
+      count = 1,
+      windowSize = 100,
+      filters,
+      excluded,
+      seed,
+      pick,
+      attempts: requestedAttempts,
+      adaptiveDepth,
+    } = options;
+    const cfg = GAMES[game];
+    const analysis = analyzeAdaptive(game, draws, stats, pick, windowSize, adaptiveDepth || 8);
+    const rng = makeRng(seed);
+    const mainExcluded = new Set(Array.isArray(excluded) ? excluded : excluded?.main || []);
+    const specialExcluded = new Set(Array.isArray(excluded) ? [] : excluded?.special || []);
+    const profiles = buildAdaptiveProfiles(pick);
+    const tickets = [];
+    const previousMains = [];
+    const usedKeys = new Set();
+    let relaxed = 0;
+    const attempts = requestedAttempts || 118;
+
+    for (let index = 0; index < count; index++) {
+      const profile = profiles[index % profiles.length];
+      const weights = mixExpertWeights(analysis.expertWeights, profile, rng);
+      const plan = makeAdaptiveProfilePlan(analysis, profile, rng, pick);
+      let best = null;
+      let bestObjective = -Infinity;
+      let fallback = null;
+      let fallbackObjective = -Infinity;
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        const main = sampleAdaptiveZone(
+          stats.main,
+          pick,
+          analysis.mainScores,
+          weights,
+          rng,
+          mainExcluded,
+          plan
+        );
+        const special = cfg.special
+          ? sampleAdaptiveZone(
+              stats.special,
+              cfg.special.pick,
+              analysis.specialScores,
+              analysis.specialWeights,
+              rng,
+              specialExcluded,
+              null
+            )
+          : [];
+        const metrics = metricsOf(main, cfg.main.max);
+        const last = stats.latest;
+        const neighborCandidates = neighborSet(last.main, cfg.main.max);
+        metrics.repeatCount = intersectionCount(last.main, main);
+        metrics.neighborCount = main.filter((n) => neighborCandidates.has(n)).length;
+        const scored = scoreSet(main, stats, cfg, pick);
+        const candidate = {
+          main,
+          special,
+          score: scored.score,
+          subscores: scored.subscores,
+          metrics: { ...metrics, ...scored.metrics, repeatCount: metrics.repeatCount, neighborCount: metrics.neighborCount },
+          stats,
+        };
+        candidate.adaptiveFit = adaptiveObjective(candidate, plan, analysis.mainScores, weights);
+        if (!fallback || candidate.adaptiveFit > fallbackObjective) {
+          fallback = candidate;
+          fallbackObjective = candidate.adaptiveFit;
+        }
+        const key = main.join("-") + "|" + special.join("-");
+        if (usedKeys.has(key)) continue;
+        const maxOverlap = Math.max(1, pick - 2);
+        if (previousMains.some((previous) => intersectionCount(previous, main) > maxOverlap)) continue;
+        if (!passesAdaptiveFilters(candidate.metrics, filters, pick, cfg.main.max, plan)) continue;
+        if (candidate.adaptiveFit > bestObjective) {
+          best = candidate;
+          bestObjective = candidate.adaptiveFit;
+        }
+        if (best && candidate.adaptiveFit > 0.92 && attempt > 18) break;
+      }
+      if (!best) {
+        best = fallback;
+        relaxed++;
+      }
+      if (!best) {
+        const main = sampleAdaptiveZone(
+          stats.main,
+          pick,
+          analysis.mainScores,
+          analysis.expertWeights,
+          rng,
+          mainExcluded,
+          null
+        );
+        const special = cfg.special
+          ? sampleAdaptiveZone(
+              stats.special,
+              cfg.special.pick,
+              analysis.specialScores,
+              analysis.specialWeights,
+              rng,
+              specialExcluded,
+              null
+            )
+          : [];
+        const scored = scoreSet(main, stats, cfg, pick);
+        best = {
+          main,
+          special,
+          score: scored.score,
+          subscores: scored.subscores,
+          metrics: { ...metricsOf(main, cfg.main.max), repeatCount: 0, neighborCount: 0 },
+          stats,
+          adaptiveFit: 0,
+        };
+      }
+      usedKeys.add(best.main.join("-") + "|" + best.special.join("-"));
+      previousMains.push(best.main);
+      const { stats: statsRef, ...ticket } = best;
+      ticket.mainLabel = cfg.mainLabel;
+      ticket.specialLabel = cfg.specialLabel;
+      ticket.pick = pick;
+      ticket.profile = { key: profile.key, name: profile.name, desc: profile.desc };
+      ticket.repeatTarget = plan.repeatTarget;
+      ticket.sumCenter = round(plan.sumCenter, 1);
+      ticket.expertMix = Object.entries(weights)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([key, value]) => ({ key, name: EXPERT_PRIORS[key].name, weight: round(value * 100, 1) }));
+      tickets.push(ticket);
+    }
+
+    return {
+      tickets,
+      stats,
+      meta: {
+        game,
+        strategy: "adaptive",
+        strategyName: STRATEGIES.adaptive.name,
+        count,
+        pick,
+        windowSize: stats.windowSize,
+        seed: Number(seed),
+        generatedAt: new Date().toISOString(),
+        relaxed,
+        analysis: adaptivePublicAnalysis(analysis),
+        profiles: profiles.map((profile) => ({ key: profile.key, name: profile.name, desc: profile.desc })),
+      },
+    };
+  }
+
   /**
    * 生成选号
    * @param {object} options
@@ -543,28 +1284,48 @@
     const {
       game,
       draws,
-      strategy = "balanced",
+      strategy: requestedStrategy = "adaptive",
       count = 1,
       windowSize = 100,
       filters = { odd: true, size: true, sum: true, consecutive: true, coverage: true },
       excluded,
-      seed = Date.now(),
+      seed: requestedSeed = Date.now(),
       pick: requestedPick,
       attempts: requestedAttempts,
+      adaptiveDepth,
     } = options;
+    const strategy = requestedStrategy === "balanced" ? "adaptive" : requestedStrategy;
+    const seed = Number(requestedSeed) || Date.now();
     const cfg = GAMES[game];
     if (!cfg) throw new Error("未知彩种：" + game);
     if (!STRATEGIES[strategy]) throw new Error("未知策略：" + strategy);
     if (!Array.isArray(draws) || draws.length < 20) throw new Error("历史数据不足，无法推演");
     const pick = getPickCount(game, requestedPick);
     const stats = prepare(game, draws, windowSize);
+    if (strategy === "adaptive") {
+      return generateAdaptive(
+        {
+          game,
+          draws,
+          count,
+          windowSize,
+          filters,
+          excluded,
+          seed,
+          pick,
+          attempts: requestedAttempts,
+          adaptiveDepth,
+        },
+        stats
+      );
+    }
     const rng = makeRng(seed);
     const mainExcluded = new Set(Array.isArray(excluded) ? excluded : excluded?.main || []);
     const specialExcluded = new Set(Array.isArray(excluded) ? [] : excluded?.special || []);
     const tickets = [];
     const usedMain = new Set();
     let relaxed = 0;
-    const baseAttempts = requestedAttempts || (strategy === "balanced" ? 88 : 56);
+    const baseAttempts = requestedAttempts || 62;
 
     for (let t = 0; t < count; t++) {
       let best = null;
@@ -597,7 +1358,6 @@
           bestPass = true;
         }
         if (strategy === "random") break;
-        if (strategy === "balanced" && best && best.score >= 97.5) break;
       }
       if (!best) {
         best = fallback;
@@ -670,7 +1430,7 @@
     const {
       game,
       draws,
-      strategy = "balanced",
+      strategy = "adaptive",
       windowSize = 100,
       filters = { odd: true, size: true, sum: true, consecutive: true, coverage: true },
       pick: requestedPick,
@@ -696,7 +1456,8 @@
         filters,
         pick,
         seed: seed + i * 97,
-        attempts: 36,
+        attempts: strategy === "adaptive" ? 58 : 36,
+        adaptiveDepth: 4,
       });
       const ticket = result.tickets[0];
       const mainHits = intersectionCount(ticket.main, actual.main);
@@ -742,6 +1503,7 @@
     getPickOptions,
     getPickCount,
     prepare,
+    analyzeAdaptive,
     generate,
     backtest,
     scoreSet,
