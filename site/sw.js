@@ -2,7 +2,7 @@
  * 策略：页面导航 network-first（保证看到最新开奖数据），
  * 静态资源 stale-while-revalidate；离线时回退到最后一次缓存。
  */
-const CACHE = "sancai-online-v1";
+const CACHE = "sancai-online-v2";
 const SHELL = [
   "./",
   "./index.html",
@@ -37,14 +37,18 @@ self.addEventListener("message", (event) => {
 
 async function networkFirstNavigation(request) {
   const cache = await caches.open(CACHE);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2600);
   try {
-    const fresh = await fetch(request, { cache: "no-store" });
+    const fresh = await fetch(request, { cache: "no-store", signal: controller.signal });
     if (fresh && fresh.ok) {
       await cache.put("./index.html", fresh.clone());
     }
     return fresh;
   } catch {
     return (await cache.match("./index.html")) || (await cache.match("./")) || Response.error();
+  } finally {
+    clearTimeout(timer);
   }
 }
 
