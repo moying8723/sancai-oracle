@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-game="dlt">
+<html lang="zh-CN" data-game="dlt" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#06080d" />
+  <meta name="theme-color" content="#f5f1e8" />
   <title>天机三彩 · 智能选号预测终端</title>
   <meta name="description" content="基于真实历史开奖数据的超级大乐透、双色球、快乐8统计选号与结构分析终端。理性购彩，娱乐参考。" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2307090f'/%3E%3Ccircle cx='32' cy='32' r='23' fill='none' stroke='%23d9b96b' stroke-width='1.4'/%3E%3Ccircle cx='32' cy='32' r='17' fill='none' stroke='%23d9b96b' stroke-width='.6' stroke-dasharray='2 4'/%3E%3Ctext x='32' y='41' text-anchor='middle' font-family='KaiTi,serif' font-size='24' fill='%23e8cf8d'%3E天%3C/text%3E%3C/svg%3E" />
@@ -49,6 +49,11 @@
       </nav>
 
       <div class="topbar-actions">
+        <button class="top-btn theme-btn" type="button" id="btn-theme" aria-label="切换明亮/暗色主题">
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 14.4A8.4 8.4 0 0 1 9.6 3.8 8.5 8.5 0 1 0 20.2 14.4z"/></svg>
+          <span id="theme-label">明亮</span>
+        </button>
         <button class="top-btn" type="button" id="btn-probability">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.2a2.5 2.5 0 1 1 3.8 2.1c-.9.6-1.4 1.1-1.4 2.1"/><path d="M12 17h.01"/></svg>
           <span>概率公开</span>
@@ -195,7 +200,15 @@
             <span class="panel-index">02</span>
             <h2>天机推演</h2>
             <span class="panel-en">ORACLE OUTPUT</span>
-            <span class="stage-meta" id="stage-meta">第 26127 期 · 天机均衡</span>
+            <span class="stage-meta" id="stage-meta">第 26127 期 · 天机自适应</span>
+          </div>
+          <div class="adaptive-bar" id="adaptive-bar" hidden>
+            <div class="adaptive-bar-regime">
+              <span class="adaptive-dot" aria-hidden="true"></span>
+              <b id="adaptive-regime">正在分析近期形态</b>
+              <span id="adaptive-summary">结合上期重号、遗漏、和值与专家校准</span>
+            </div>
+            <div class="adaptive-bar-metrics" id="adaptive-metrics"></div>
           </div>
           <div class="stage-aura" aria-hidden="true"></div>
           <div class="stage-watermark" aria-hidden="true">機</div>
@@ -218,6 +231,7 @@
             </div>
           </div>
           <div class="stage-actions">
+            <button type="button" class="ghost-btn accent-btn" id="btn-adaptive-detail"><span aria-hidden="true">◈</span> 自主分析</button>
             <button type="button" class="ghost-btn" id="btn-regenerate"><span aria-hidden="true">↻</span> 再推演一次</button>
             <button type="button" class="ghost-btn" id="btn-copy"><span aria-hidden="true">⧉</span> 复制号码</button>
             <button type="button" class="ghost-btn" id="btn-save"><span aria-hidden="true">♡</span> 收藏本组</button>
@@ -367,7 +381,7 @@
             <p>让历史自己说话：用当期之前的数据生成一注，再与真实开奖比对。</p>
           </div>
           <div class="lab-actions">
-            <span class="lab-game-pill" id="lab-game">超级大乐透 · 天机均衡</span>
+            <span class="lab-game-pill" id="lab-game">超级大乐透 · 天机自适应</span>
             <button type="button" class="gold-btn" id="btn-backtest">运行 60 期回测 <span aria-hidden="true">→</span></button>
           </div>
         </div>
@@ -383,6 +397,29 @@
       <div class="modal-foot">
         <span>概率数字为公开规则计算值。</span>
         <span>数据来源：500彩票网公开开奖数据</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 自主分析 -->
+  <div class="modal" id="modal-adaptive" hidden>
+    <div class="modal-veil" data-close-modal></div>
+    <div class="modal-card modal-wide adaptive-modal" role="dialog" aria-modal="true" aria-labelledby="adaptive-title">
+      <button type="button" class="modal-close" data-close-modal aria-label="关闭">×</button>
+      <div class="modal-head">
+        <span class="eyebrow"><span class="live-dot"></span>ADAPTIVE ENGINE · 本期分析</span>
+        <h2 id="adaptive-title">自主分析与策略校准</h2>
+        <p id="adaptive-modal-desc">读取最新一期与近十期形态，再按近期专家表现自动调整权重。</p>
+      </div>
+      <div class="adaptive-report" id="adaptive-report">
+        <div class="lab-placeholder">
+          <span class="lab-compass">◈</span>
+          <p>先完成一次天机自适应推演，这里会显示完整的分析过程。</p>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span>分析基于历史开奖统计，不改变随机开奖概率。</span>
+        <span>仅供娱乐参考</span>
       </div>
     </div>
   </div>
@@ -410,9 +447,10 @@
         <div class="about-block">
           <h3>算法说明</h3>
           <ul>
-            <li>统计特征：出现频率、当前遗漏、近十期动能、与上期号码的共现关联。</li>
-            <li>六种策略：均衡、热号、冷号、黄金分割、关联共振、纯随机。</li>
-            <li>结构过滤：奇偶、大小、和值、连号、三区覆盖。</li>
+            <li>统计特征：出现频率、当前遗漏、近十期动能、上期重号/邻号、共现关联。</li>
+            <li>天机自适应：用最近若干期的历史切片校准六类统计专家，再按本期形态动态分配权重。</li>
+            <li>形态剧本：主线、顺势、回归、补冷、共振、分散；每注动态调整重号、和值与奇偶目标。</li>
+            <li>其他策略：热号、冷号、黄金分割、关联共振、纯随机对照。</li>
             <li>结构评分：对号码组合的分布均衡度打分，满分 100，<b>不代表中奖概率</b>。</li>
           </ul>
         </div>
