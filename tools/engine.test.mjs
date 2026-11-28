@@ -101,8 +101,29 @@ check("过度杀号报错", tooMany);
 
 // 快乐8选一至选十
 for (let pick = 1; pick <= 10; pick++) {
-  const r = generate({ game: "kl8", draws: data.games.kl8.draws, pick, count: 2, seed: pick, strategy: "balanced" });
+  const r = generate({ game: "kl8", draws: data.games.kl8.draws, pick, count: 2, seed: pick, strategy: "adaptive" });
   check(`快乐8 选${pick}`, r.tickets.every((t) => t.main.length === pick));
+}
+
+// 自适应分析：专家权重、形态信号、动态目标、多剧本
+for (const key of Object.keys(GAMES)) {
+  const result = generate({
+    game: key,
+    draws: data.games[key].draws,
+    strategy: "adaptive",
+    count: 3,
+    pick: key === "kl8" ? 10 : undefined,
+    seed: 20261128,
+  });
+  const analysis = result.meta.analysis;
+  check(`${key} 自适应分析`, Boolean(analysis));
+  check(`${key} 专家权重`, analysis.experts.length === 6 && Math.abs(analysis.experts.reduce((a, b) => a + b.weight, 0) - 100) < 0.7);
+  check(`${key} 形态信号`, analysis.signals.length >= 4 && analysis.regime.length > 0);
+  check(`${key} 重号目标`, analysis.repeat.target >= 0 && analysis.repeat.target <= 6);
+  check(`${key} 动态和值`, analysis.sum.center > 0 && analysis.sum.window > 0);
+  check(`${key} 上一期关系`, analysis.lastDraw.main.length > 0);
+  check(`${key} 多剧本`, new Set(result.tickets.map((t) => t.profile.name)).size >= 2);
+  check(`${key} 每注重号标签`, result.tickets.every((t) => Number.isInteger(t.metrics.repeatCount)));
 }
 
 // 策略倾向：热号策略热度应高于冷号策略
